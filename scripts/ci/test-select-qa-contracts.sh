@@ -10,8 +10,8 @@ cleanup() {
 trap cleanup EXIT
 
 printf '%s\n' "message.go" > "${tmp_dir}/files"
-output="$("${selector}" --files-from "${tmp_dir}/files")"
-grep -Fq "QA contract wire-conformance:" <<< "${output}"
+output="$(GITHUB_OUTPUT="${tmp_dir}/message-output" "${selector}" --files-from "${tmp_dir}/files")"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/message-output"
 grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 
 grep -Fq "QA contract rust-parity:" <<< "${output}"
@@ -38,7 +38,6 @@ printf '%s\n' "localagent/codes.go" > "${tmp_dir}/files"
 output="$(GITHUB_OUTPUT="${tmp_dir}/localagent-output" "${selector}" --files-from "${tmp_dir}/files")"
 grep -Fxq 'checks_required=true' "${tmp_dir}/localagent-output"
 grep -Fxq 'go_checks_required=true' "${tmp_dir}/localagent-output"
-grep -Fq "QA contract wire-conformance:" <<< "${output}"
 grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 if grep -Fq "QA contract rust-parity:" <<< "${output}"; then
   echo "localagent Go change unexpectedly selected Rust parity" >&2
@@ -48,7 +47,6 @@ fi
 printf '%s\n' "go.mod" > "${tmp_dir}/files"
 output="$(GITHUB_OUTPUT="${tmp_dir}/gomod-output" "${selector}" --files-from "${tmp_dir}/files")"
 grep -Fxq 'go_checks_required=true' "${tmp_dir}/gomod-output"
-grep -Fq "QA contract wire-conformance:" <<< "${output}"
 grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 if grep -Fq "QA contract rust-parity:" <<< "${output}"; then
   echo "go.mod change unexpectedly selected Rust parity" >&2
@@ -62,15 +60,15 @@ for source in agent_runtime.go docker_endpoint.go remote_access.go system_operat
 done
 
 printf '%s\n' "power_test.go" > "${tmp_dir}/files"
-output="$("${selector}" --files-from "${tmp_dir}/files")"
-grep -Fq "QA contract wire-conformance:" <<< "${output}"
+output="$(GITHUB_OUTPUT="${tmp_dir}/test-output" "${selector}" --files-from "${tmp_dir}/files")"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/test-output"
 if grep -Fq "QA contract consumer-compatibility:" <<< "${output}"; then
   echo "test-only change unexpectedly selected downstream compatibility" >&2
   exit 1
 fi
 
-output="$("${selector}" --mode full --base '' --head HEAD)"
-grep -Fq "QA contract wire-conformance:" <<< "${output}"
+output="$(GITHUB_OUTPUT="${tmp_dir}/full-output" "${selector}" --mode full --base '' --head HEAD)"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/full-output"
 grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 
 # Manual dispatch has no before/base SHA; it must still run every contract.
@@ -85,8 +83,8 @@ if "${selector}" --base >/dev/null 2>&1; then
   exit 1
 fi
 
-output="$("${selector}" --base 0000000000000000000000000000000000000000 --head HEAD)"
-grep -Fq "QA contract wire-conformance:" <<< "${output}"
+output="$(GITHUB_OUTPUT="${tmp_dir}/zero-output" "${selector}" --base 0000000000000000000000000000000000000000 --head HEAD)"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/zero-output"
 grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 
 printf 'broken\trow\n' > "${tmp_dir}/bad-manifest"
