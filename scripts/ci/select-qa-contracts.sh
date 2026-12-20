@@ -58,14 +58,25 @@ if [[ "${mode}" == "auto" ]]; then
   fi
 fi
 
-# Only known prose can skip source checks; unknown paths and full runs keep them.
+# Only known prose skips all source checks. Rust-only changes skip Go checks
+# while keeping Rust parity; unknown paths and full runs keep every check.
 checks_required=true
+go_checks_required=true
 if [[ "${mode}" == "auto" ]]; then
   checks_required=false
+  go_checks_required=false
   while IFS= read -r changed_file; do
+    [[ -z "${changed_file}" ]] && continue
     case "${changed_file}" in
-      README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|LICENSE|docs/*.md|notes/*.md) ;;
-      *) checks_required=true; break ;;
+      README.md|*/README.md|CHANGELOG.md|AGENTS.md|CLAUDE.md|LICENSE|docs/*.md|notes/*.md) ;;
+      rust/*)
+        checks_required=true
+        ;;
+      *)
+        checks_required=true
+        go_checks_required=true
+        break
+        ;;
     esac
   done < "${files_tmp}"
 fi
@@ -106,6 +117,7 @@ fi
 if [[ -n "${GITHUB_OUTPUT:-}" ]]; then
   {
     echo "checks_required=${checks_required}"
+    echo "go_checks_required=${go_checks_required}"
     echo "contracts=${contracts}"
     echo "mode=${mode}"
   } >> "${GITHUB_OUTPUT}"

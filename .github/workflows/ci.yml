@@ -23,10 +23,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Read pinned cloc SHA-256
+        id: cloc-meta
+        run: |
+          set -euo pipefail
+          sha="$(python3 -c 'import sys; sys.path.insert(0, "scripts/ci"); import importlib.util; s=importlib.util.spec_from_file_location("c", "scripts/ci/check-line-limit.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.CLOC_SHA256)')"
+          test -n "${sha}"
+          echo "sha256=${sha}" >> "${GITHUB_OUTPUT}"
+      - name: Cache pinned cloc 2.10
+        id: cloc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cloc-2.10
+          key: cloc-2.10-${{ steps.cloc-meta.outputs.sha256 }}
+      - name: Fetch pinned cloc 2.10
+        if: steps.cloc-cache.outputs.cache-hit != 'true'
+        run: |
+          cloc_path="${RUNNER_TEMP}/cloc-2.10"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/AlDanial/cloc/eb5cef64db2b2d4380f501568cc584b7cab4ba50/cloc \
+            --output "${cloc_path}"
+          echo "${{ steps.cloc-meta.outputs.sha256 }}  ${cloc_path}" | sha256sum --check --quiet
       - name: Check line-limit gate behavior
+        env:
+          LABTETHER_CLOC: ${{ runner.temp }}/cloc-2.10
         run: python3 -m unittest scripts/ci/test_line_limit.py
       - name: Enforce full-repository line limit
-        run: python3 scripts/ci/check-line-limit.py
+        run: python3 scripts/ci/check-line-limit.py --cloc "${RUNNER_TEMP}/cloc-2.10"
       - name: Block personal details
         run: python3 scripts/ci/check-private-info.py
 
@@ -35,6 +58,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       checks_required: ${{ steps.select.outputs.checks_required }}
+      go_checks_required: ${{ steps.select.outputs.go_checks_required }}
       contracts: ${{ steps.select.outputs.contracts }}
       mode: ${{ steps.select.outputs.mode }}
     steps:
@@ -75,11 +99,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Setup Go
+        id: go
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.2'
+          go-version-file: go.mod
+          cache: false
       - name: Check formatting
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
         run: |
           UNFORMATTED=$(gofmt -l .)
           if [ -n "$UNFORMATTED" ]; then
@@ -89,16 +117,25 @@ jobs:
           fi
       - run: go vet ./...
         name: Vet
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
       - run: go test -race ./...
-        name: Race test
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        name: Race test (includes wire conformance fixtures)
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
+      - name: Restore pinned gosec binary
+        id: gosec-cache
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/quality-bin/gosec
+          key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go.outputs.go-version }}-gosec-v2.30.0
       - name: Install pinned source-quality tools
         env:
           GOBIN: ${{ runner.temp }}/quality-bin
-          CHECKS_REQUIRED: ${{ needs.qa-contracts.outputs.checks_required }}
+          GO_CHECKS_REQUIRED: ${{ needs.qa-contracts.outputs.go_checks_required }}
+          GOSEC_CACHE_HIT: ${{ steps.gosec-cache.outputs.cache-hit }}
         run: |
-          if [[ "${CHECKS_REQUIRED}" != "false" ]]; then
+          mkdir -p "${GOBIN}"
+          if [[ "${GO_CHECKS_REQUIRED}" != "false" && ( "${GOSEC_CACHE_HIT}" != "true" || ! -x "${GOBIN}/gosec" ) ]]; then
             go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
           fi
           # actionlint and gitleaks are release binaries pinned by SHA-256.
@@ -120,29 +157,20 @@ jobs:
             https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
           echo "${GOBIN}" >> "${GITHUB_PATH}"
       - name: Go security scan
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
         run: |
           bash ./scripts/ci/test-gosec-gate.sh
           bash ./scripts/check-gosec.sh
+      - name: Save pinned gosec binary
+        if: needs.qa-contracts.outputs.go_checks_required != 'false' && ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.gosec-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/quality-bin/gosec
+          key: ${{ steps.gosec-cache.outputs.cache-primary-key }}
       - name: Lint GitHub Actions workflows
         run: actionlint
       - name: Scan current source for secrets
         run: gitleaks dir . --no-banner --redact --timeout 300
-
-  wire-conformance:
-    needs: qa-contracts
-    if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',wire-conformance,')
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
-        with:
-          go-version: '1.27.2'
-      - name: Prove language-neutral wire fixtures
-        run: go test -run '^TestAgentWireConformanceFixtures$' ./...
 
   rust-parity:
     name: Rust crate / parity with Go
@@ -158,21 +186,63 @@ jobs:
         with:
           persist-credentials: false
       # rust/rust-toolchain.toml asks for stable; the runner image can be one
-      # release behind, so fetch the latest first.
+      # release behind, so update in place instead of caching the 200+ MB toolchain.
       - name: Use the latest stable Rust
-        run: rustup update stable --no-self-update
+        id: rustc
+        run: |
+          rustup update stable --no-self-update
+          installed="$(rustup component list --installed --toolchain stable 2>/dev/null || true)"
+          if ! grep -q '^clippy-' <<< "${installed}" || ! grep -q '^rustfmt-' <<< "${installed}"; then
+            rustup component add --toolchain stable clippy rustfmt
+          fi
+          rustc_id="$(rustc -vV | awk '/^release:/ {r=$2} /^commit-hash:/ {c=$2} END {print r "-" substr(c, 1, 9)}')"
+          echo "version=${rustc_id}" >> "${GITHUB_OUTPUT}"
+      - name: Restore Cargo registry and git db
+        id: cargo-deps-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-deps-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-deps-
+      - name: Restore Rust target
+        id: rust-target-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target/
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-target-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-target-${{ steps.rustc.outputs.version }}-
       - name: Check formatting
         run: cargo fmt --check
       - name: Lint
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Prove the Rust crate matches the Go package and the fixtures
         run: cargo test --locked
+      - name: Save Cargo registry and git db
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.cargo-deps-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ steps.cargo-deps-cache.outputs.cache-primary-key }}
+      - name: Save Rust target
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.rust-target-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target/
+          key: ${{ steps.rust-target-cache.outputs.cache-primary-key }}
 
-  consumer-compatibility:
+  consumer-hub:
     needs: qa-contracts
     if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',consumer-compatibility,')
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     steps:
       - name: Checkout exact protocol revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -184,6 +254,63 @@ jobs:
           repository: labtether/labtether
           path: _consumers/hub
           persist-credentials: false
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Read Go cache paths
+        id: go-env
+        run: |
+          {
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "goversion=$(go env GOVERSION)"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Restore Hub Go modules
+        id: hub-gomod-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: ${{ runner.os }}-consumer-hub-gomod-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('_consumers/hub/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-consumer-hub-gomod-${{ steps.go-env.outputs.goversion }}-
+      - name: Restore Hub Go build cache
+        id: hub-gocache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ runner.os }}-consumer-hub-gocache-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('_consumers/hub/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-consumer-hub-gocache-${{ steps.go-env.outputs.goversion }}-
+      - name: Prove Hub against exact protocol revision
+        working-directory: _consumers/hub
+        run: |
+          go mod edit -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
+          go test -run '^$' ./...
+          go test ./internal/agentmgr
+      - name: Save Hub Go modules
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.hub-gomod-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: ${{ steps.hub-gomod-cache.outputs.cache-primary-key }}
+      - name: Save Hub Go build cache
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.hub-gocache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.hub-gocache.outputs.cache-primary-key }}
+
+  consumer-agent:
+    needs: qa-contracts
+    if: needs.qa-contracts.outputs.checks_required != 'false' && contains(format(',{0},', needs.qa-contracts.outputs.contracts), ',consumer-compatibility,')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout exact protocol revision
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - name: Checkout current Go agent consumer
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -192,22 +319,53 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.2'
-      - name: Prove Hub against exact protocol revision
-        working-directory: _consumers/hub
+          go-version-file: go.mod
+          cache: false
+      - name: Read Go cache paths
+        id: go-env
         run: |
-          go mod edit -go="$(awk '$1 == "go" {print $2; exit}' "${GITHUB_WORKSPACE}/go.mod")" -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
-          go test -run '^$' ./...
-          go test ./internal/agentmgr
+          {
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "goversion=$(go env GOVERSION)"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Restore Go agent modules
+        id: agent-gomod-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: ${{ runner.os }}-consumer-agent-gomod-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('_consumers/agent/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-consumer-agent-gomod-${{ steps.go-env.outputs.goversion }}-
+      - name: Restore Go agent build cache
+        id: agent-gocache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ runner.os }}-consumer-agent-gocache-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('_consumers/agent/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-consumer-agent-gocache-${{ steps.go-env.outputs.goversion }}-
       - name: Prove Go agent against exact protocol revision
         working-directory: _consumers/agent
         run: |
-          go mod edit -go="$(awk '$1 == "go" {print $2; exit}' "${GITHUB_WORKSPACE}/go.mod")" -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
+          go mod edit -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
           go test ./...
+      - name: Save Go agent modules
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.agent-gomod-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: ${{ steps.agent-gomod-cache.outputs.cache-primary-key }}
+      - name: Save Go agent build cache
+        if: ((github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) && steps.agent-gocache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ steps.agent-gocache.outputs.cache-primary-key }}
 
   ci-result:
     name: CI result
-    needs: [line-limit, qa-contracts, go-checks, wire-conformance, rust-parity, consumer-compatibility]
+    needs: [line-limit, qa-contracts, go-checks, rust-parity, consumer-hub, consumer-agent]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 2
@@ -225,11 +383,15 @@ jobs:
           required = {"line-limit", "qa-contracts", "go-checks"}
           outputs = jobs["qa-contracts"]["outputs"]
           checks = outputs.get("checks_required")
-          if checks not in ("true", "false"):
+          go_checks = outputs.get("go_checks_required")
+          if checks not in ("true", "false") or go_checks not in ("true", "false"):
               sys.exit("QA selection did not produce a valid check plan")
           selected = set(outputs.get("contracts", "").split(","))
           if checks == "true":
-              required.update(selected & {"wire-conformance", "rust-parity", "consumer-compatibility"})
+              if "rust-parity" in selected:
+                  required.add("rust-parity")
+              if "consumer-compatibility" in selected:
+                  required.update(("consumer-hub", "consumer-agent"))
           failed = [name for name, job in jobs.items()
                     if job["result"] not in (("success",) if name in required else ("success", "skipped"))]
           if failed:
