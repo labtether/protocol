@@ -17,10 +17,41 @@ grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 grep -Fq "QA contract rust-parity:" <<< "${output}"
 
 printf '%s\n' "rust/src/files.rs" > "${tmp_dir}/files"
-output="$("${selector}" --files-from "${tmp_dir}/files")"
+output="$(GITHUB_OUTPUT="${tmp_dir}/rust-output" "${selector}" --files-from "${tmp_dir}/files")"
+grep -Fxq 'checks_required=true' "${tmp_dir}/rust-output"
+grep -Fxq 'go_checks_required=false' "${tmp_dir}/rust-output"
 grep -Fq "QA contract rust-parity:" <<< "${output}"
 if grep -Fq "QA contract consumer-compatibility:" <<< "${output}"; then
   echo "Rust-only change unexpectedly selected the Go consumers" >&2
+  exit 1
+fi
+
+for doc in README.md localagent/README.md rust/README.md; do
+  printf '%s\n' "${doc}" > "${tmp_dir}/files"
+  : > "${tmp_dir}/doc-output"
+  GITHUB_OUTPUT="${tmp_dir}/doc-output" "${selector}" --files-from "${tmp_dir}/files" >/dev/null
+  grep -Fxq 'checks_required=false' "${tmp_dir}/doc-output"
+  grep -Fxq 'go_checks_required=false' "${tmp_dir}/doc-output"
+done
+
+printf '%s\n' "localagent/codes.go" > "${tmp_dir}/files"
+output="$(GITHUB_OUTPUT="${tmp_dir}/localagent-output" "${selector}" --files-from "${tmp_dir}/files")"
+grep -Fxq 'checks_required=true' "${tmp_dir}/localagent-output"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/localagent-output"
+grep -Fq "QA contract wire-conformance:" <<< "${output}"
+grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
+if grep -Fq "QA contract rust-parity:" <<< "${output}"; then
+  echo "localagent Go change unexpectedly selected Rust parity" >&2
+  exit 1
+fi
+
+printf '%s\n' "go.mod" > "${tmp_dir}/files"
+output="$(GITHUB_OUTPUT="${tmp_dir}/gomod-output" "${selector}" --files-from "${tmp_dir}/files")"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/gomod-output"
+grep -Fq "QA contract wire-conformance:" <<< "${output}"
+grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
+if grep -Fq "QA contract rust-parity:" <<< "${output}"; then
+  echo "go.mod change unexpectedly selected Rust parity" >&2
   exit 1
 fi
 
@@ -46,6 +77,7 @@ grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 output="$(GITHUB_OUTPUT="${tmp_dir}/manual-output" "${selector}" --base '' --head HEAD)"
 grep -Fxq 'mode=full' "${tmp_dir}/manual-output"
 grep -Fxq 'checks_required=true' "${tmp_dir}/manual-output"
+grep -Fxq 'go_checks_required=true' "${tmp_dir}/manual-output"
 grep -Fq "QA contract consumer-compatibility:" <<< "${output}"
 
 if "${selector}" --base >/dev/null 2>&1; then

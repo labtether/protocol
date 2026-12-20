@@ -23,10 +23,33 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Read pinned cloc SHA-256
+        id: cloc-meta
+        run: |
+          set -euo pipefail
+          sha="$(python3 -c 'import sys; sys.path.insert(0, "scripts/ci"); import importlib.util; s=importlib.util.spec_from_file_location("c", "scripts/ci/check-line-limit.py"); m=importlib.util.module_from_spec(s); s.loader.exec_module(m); print(m.CLOC_SHA256)')"
+          test -n "${sha}"
+          echo "sha256=${sha}" >> "${GITHUB_OUTPUT}"
+      - name: Cache pinned cloc 2.10
+        id: cloc-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/cloc-2.10
+          key: cloc-2.10-${{ steps.cloc-meta.outputs.sha256 }}
+      - name: Fetch pinned cloc 2.10
+        if: steps.cloc-cache.outputs.cache-hit != 'true'
+        run: |
+          cloc_path="${RUNNER_TEMP}/cloc-2.10"
+          curl --fail --location --silent --show-error --retry 3 \
+            https://raw.githubusercontent.com/AlDanial/cloc/eb5cef64db2b2d4380f501568cc584b7cab4ba50/cloc \
+            --output "${cloc_path}"
+          echo "${{ steps.cloc-meta.outputs.sha256 }}  ${cloc_path}" | sha256sum --check --quiet
       - name: Check line-limit gate behavior
+        env:
+          LABTETHER_CLOC: ${{ runner.temp }}/cloc-2.10
         run: python3 -m unittest scripts/ci/test_line_limit.py
       - name: Enforce full-repository line limit
-        run: python3 scripts/ci/check-line-limit.py
+        run: python3 scripts/ci/check-line-limit.py --cloc "${RUNNER_TEMP}/cloc-2.10"
       - name: Block personal details
         run: python3 scripts/ci/check-private-info.py
 
@@ -35,6 +58,7 @@ jobs:
     timeout-minutes: 5
     outputs:
       checks_required: ${{ steps.select.outputs.checks_required }}
+      go_checks_required: ${{ steps.select.outputs.go_checks_required }}
       contracts: ${{ steps.select.outputs.contracts }}
       mode: ${{ steps.select.outputs.mode }}
     steps:
@@ -75,11 +99,15 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      - name: Setup Go
+        id: go
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.2'
+          go-version-file: go.mod
+          cache: false
       - name: Check formatting
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
         run: |
           UNFORMATTED=$(gofmt -l .)
           if [ -n "$UNFORMATTED" ]; then
@@ -89,16 +117,25 @@ jobs:
           fi
       - run: go vet ./...
         name: Vet
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
       - run: go test -race ./...
         name: Race test
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
+      - name: Cache pinned gosec binary
+        id: gosec-cache
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/quality-bin/gosec
+          key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go.outputs.go-version }}-gosec-v2.30.0
       - name: Install pinned source-quality tools
         env:
           GOBIN: ${{ runner.temp }}/quality-bin
-          CHECKS_REQUIRED: ${{ needs.qa-contracts.outputs.checks_required }}
+          GO_CHECKS_REQUIRED: ${{ needs.qa-contracts.outputs.go_checks_required }}
+          GOSEC_CACHE_HIT: ${{ steps.gosec-cache.outputs.cache-hit }}
         run: |
-          if [[ "${CHECKS_REQUIRED}" != "false" ]]; then
+          mkdir -p "${GOBIN}"
+          if [[ "${GO_CHECKS_REQUIRED}" != "false" && ( "${GOSEC_CACHE_HIT}" != "true" || ! -x "${GOBIN}/gosec" ) ]]; then
             go install github.com/securego/gosec/v2/cmd/gosec@v2.30.0
           fi
           # actionlint and gitleaks are release binaries pinned by SHA-256.
@@ -120,7 +157,7 @@ jobs:
             https://github.com/gitleaks/gitleaks/releases/download/v8.30.1/gitleaks_8.30.1_linux_x64.tar.gz
           echo "${GOBIN}" >> "${GITHUB_PATH}"
       - name: Go security scan
-        if: needs.qa-contracts.outputs.checks_required != 'false'
+        if: needs.qa-contracts.outputs.go_checks_required != 'false'
         run: |
           bash ./scripts/ci/test-gosec-gate.sh
           bash ./scripts/check-gosec.sh
@@ -140,7 +177,8 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.2'
+          go-version-file: go.mod
+          cache: false
       - name: Prove language-neutral wire fixtures
         run: go test -run '^TestAgentWireConformanceFixtures$' ./...
 
@@ -157,10 +195,79 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Resolve latest stable Rust version
+        id: rust-version
+        run: |
+          manifest="${RUNNER_TEMP}/channel-rust-stable.toml"
+          version=""
+          release=""
+          if curl --fail --location --silent --show-error --retry 3 \
+            https://static.rust-lang.org/dist/channel-rust-stable.toml --output "${manifest}"; then
+            parsed="$(python3 - "${manifest}" <<'PY'
+          import re, sys, tomllib
+          with open(sys.argv[1], "rb") as fh:
+              data = tomllib.load(fh)
+          parts = data["pkg"]["rust"]["version"].split()
+          release = parts[0] if parts else ""
+          commit = parts[1].lstrip("(") if len(parts) > 1 else ""
+          token = f"{release}-{commit}" if commit else release
+          print(re.sub(r"[^0-9A-Za-z._-]+", "-", release).strip("-"))
+          print(re.sub(r"[^0-9A-Za-z._-]+", "-", token).strip("-"))
+          PY
+            )" || parsed=""
+            release="$(printf '%s\n' "${parsed}" | sed -n '1p')"
+            version="$(printf '%s\n' "${parsed}" | sed -n '2p')"
+          fi
+          {
+            echo "release=${release}"
+            echo "version=${version}"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Cache latest stable Rust toolchain
+        id: rustup-cache
+        if: steps.rust-version.outputs.version != ''
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.rustup/toolchains/stable-*
+            ~/.rustup/update-hashes/stable-*
+          key: ${{ runner.os }}-${{ runner.arch }}-rustup-stable-${{ steps.rust-version.outputs.version }}-${{ hashFiles('rust/rust-toolchain.toml') }}
       # rust/rust-toolchain.toml asks for stable; the runner image can be one
-      # release behind, so fetch the latest first.
+      # release behind, so fetch the latest when the cache does not hold it.
       - name: Use the latest stable Rust
-        run: rustup update stable --no-self-update
+        id: rustc
+        env:
+          CACHE_HIT: ${{ steps.rustup-cache.outputs.cache-hit }}
+          EXPECTED_RELEASE: ${{ steps.rust-version.outputs.release }}
+        run: |
+          installed="$(rustup component list --installed --toolchain stable 2>/dev/null || true)"
+          current="$(rustc +stable --version 2>/dev/null || true)"
+          if [[ "${CACHE_HIT}" != "true" ]] \
+            || [[ -z "${EXPECTED_RELEASE}" ]] \
+            || [[ "${current}" != "rustc ${EXPECTED_RELEASE} "* ]] \
+            || ! grep -q '^clippy-' <<< "${installed}" \
+            || ! grep -q '^rustfmt-' <<< "${installed}"; then
+            rustup update stable --no-self-update
+            rustup component add --toolchain stable clippy rustfmt
+          fi
+          rustc_id="$(rustc -vV | awk '/^release:/ {r=$2} /^commit-hash:/ {c=$2} END {print r "-" substr(c, 1, 9)}')"
+          echo "version=${rustc_id}" >> "${GITHUB_OUTPUT}"
+      - name: Cache Cargo registry and git db
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+          key: ${{ runner.os }}-${{ runner.arch }}-cargo-deps-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-cargo-deps-
+      - name: Cache Rust target
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: rust/target/
+          key: ${{ runner.os }}-${{ runner.arch }}-rust-target-${{ steps.rustc.outputs.version }}-${{ hashFiles('rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-rust-target-${{ steps.rustc.outputs.version }}-
       - name: Check formatting
         run: cargo fmt --check
       - name: Lint
@@ -192,17 +299,40 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
-          go-version: '1.27.2'
+          go-version-file: go.mod
+          cache: false
+      - name: Read Go cache paths
+        id: go-env
+        run: |
+          {
+            echo "gomodcache=$(go env GOMODCACHE)"
+            echo "gocache=$(go env GOCACHE)"
+            echo "goversion=$(go env GOVERSION)"
+          } >> "${GITHUB_OUTPUT}"
+      - name: Cache consumer Go modules
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gomodcache }}
+          key: ${{ runner.os }}-consumer-gomod-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('_consumers/hub/go.sum', '_consumers/agent/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-consumer-gomod-${{ steps.go-env.outputs.goversion }}-
+      - name: Cache consumer Go build cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ steps.go-env.outputs.gocache }}
+          key: ${{ runner.os }}-consumer-gocache-${{ steps.go-env.outputs.goversion }}-${{ hashFiles('_consumers/hub/go.sum', '_consumers/agent/go.sum') }}
+          restore-keys: |
+            ${{ runner.os }}-consumer-gocache-${{ steps.go-env.outputs.goversion }}-
       - name: Prove Hub against exact protocol revision
         working-directory: _consumers/hub
         run: |
-          go mod edit -go="$(awk '$1 == "go" {print $2; exit}' "${GITHUB_WORKSPACE}/go.mod")" -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
+          go mod edit -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
           go test -run '^$' ./...
           go test ./internal/agentmgr
       - name: Prove Go agent against exact protocol revision
         working-directory: _consumers/agent
         run: |
-          go mod edit -go="$(awk '$1 == "go" {print $2; exit}' "${GITHUB_WORKSPACE}/go.mod")" -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
+          go mod edit -replace "github.com/labtether/protocol=${GITHUB_WORKSPACE}"
           go test ./...
 
   ci-result:
@@ -225,7 +355,8 @@ jobs:
           required = {"line-limit", "qa-contracts", "go-checks"}
           outputs = jobs["qa-contracts"]["outputs"]
           checks = outputs.get("checks_required")
-          if checks not in ("true", "false"):
+          go_checks = outputs.get("go_checks_required")
+          if checks not in ("true", "false") or go_checks not in ("true", "false"):
               sys.exit("QA selection did not produce a valid check plan")
           selected = set(outputs.get("contracts", "").split(","))
           if checks == "true":
