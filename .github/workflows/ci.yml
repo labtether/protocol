@@ -88,6 +88,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/labtether/ci-toolchain@sha256:f8951ec8d989612e7ee417402b0ea21c1c2f9e511182fb71d8ee843b1f5e4339
+    defaults:
+      run:
+        shell: bash
     env:
       GOPATH: /go
       GOMODCACHE: /go/pkg/mod
@@ -95,7 +98,6 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Require source-size and selection gates
-        shell: bash
         env:
           LINE_LIMIT_RESULT: ${{ needs.line-limit.result }}
           SELECTION_RESULT: ${{ needs.qa-contracts.result }}
@@ -143,6 +145,7 @@ jobs:
     timeout-minutes: 10
     defaults:
       run:
+        shell: bash
         working-directory: rust
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -227,6 +230,9 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/labtether/ci-toolchain@sha256:f8951ec8d989612e7ee417402b0ea21c1c2f9e511182fb71d8ee843b1f5e4339
+    defaults:
+      run:
+        shell: bash
     env:
       GOPATH: /go
       GOMODCACHE: /go/pkg/mod
@@ -287,12 +293,18 @@ jobs:
     runs-on: ubuntu-latest
     container:
       image: ghcr.io/labtether/ci-toolchain@sha256:f8951ec8d989612e7ee417402b0ea21c1c2f9e511182fb71d8ee843b1f5e4339
+    defaults:
+      run:
+        shell: bash
     env:
       GOPATH: /go
       GOMODCACHE: /go/pkg/mod
       GOCACHE: /go/cache
     timeout-minutes: 10
     steps:
+      # Temporary until ci-toolchain includes iputils-ping.
+      - name: Install ping for agent network tests
+        run: DEBIAN_FRONTEND=noninteractive apt-get update -qq && apt-get install -y --no-install-recommends iputils-ping >/dev/null
       - name: Checkout exact protocol revision
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
